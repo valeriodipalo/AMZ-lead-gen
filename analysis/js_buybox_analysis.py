@@ -9,10 +9,14 @@ Usage:
     python3 js_buybox_analysis.py
 """
 
+from pathlib import Path
+
 import pandas as pd
 
-INPUT_CSV = "output/enriched_leads_lqs.csv"
-OUTPUT_CSV = "output/buybox_mismatches.csv"
+# Resolve paths relative to project root (one level up from analysis/)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+INPUT_CSV = str(PROJECT_ROOT / "output" / "enriched_leads_lqs.csv")
+OUTPUT_CSV = str(PROJECT_ROOT / "output" / "buybox_mismatches.csv")
 
 
 def main():

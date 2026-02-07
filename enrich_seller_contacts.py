@@ -37,7 +37,7 @@ APIFY_API_TOKEN = os.getenv("APIFY_API_TOKEN", "")
 APIFY_BASE_URL = "https://api.apify.com/v2"
 
 INPUT_CSV = Path("output/enriched_leads_lqs.csv")
-OUTPUT_DIR = Path("helium10/output")
+OUTPUT_DIR = Path("output")
 
 STAGE1_OUTPUT = OUTPUT_DIR / "seller_profiles.csv"
 STAGE2_OUTPUT = OUTPUT_DIR / "linkedin_people.csv"

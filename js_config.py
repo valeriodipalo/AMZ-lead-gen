@@ -27,6 +27,6 @@ JS_MAX_RETRIES = 3
 JS_RETRY_DELAY = 2  # seconds
 
 # Input/Output paths
-BLACKBOX_XLSX = "IT_AMAZON_blackBoxProducts_1_2026-02-06.xlsx"
+BLACKBOX_XLSX = "input/IT_AMAZON_blackBoxProducts_1_2026-02-06.xlsx"
 OUTPUT_DIR = "output"
 OUTPUT_CSV = f"{OUTPUT_DIR}/enriched_leads_lqs.csv"

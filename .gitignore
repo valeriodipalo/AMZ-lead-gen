@@ -11,12 +11,13 @@ __pycache__/
 venv/
 ENV/
 
-# Output files
-helium10/output/
+# Output and input data files
 output/
+input/
 *.json
 !package.json
 *.xlsx
+*.csv
 
 # Claude session transcripts
 .claude/
@@ -31,8 +32,3 @@ output/
 # OS
 .DS_Store
 Thumbs.db
-
-# Extension files (may contain session data)
-helium10/extensions/*.crx
-helium10/extensions/*.zip
-helium10/extensions/extension_config.json
