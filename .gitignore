@@ -1,0 +1,38 @@
+# Environment files (contain credentials)
+.env
+*.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+ENV/
+
+# Output files
+helium10/output/
+output/
+*.json
+!package.json
+*.xlsx
+
+# Claude session transcripts
+.claude/
+
+# MCP config (contains API keys)
+.mcp.json
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Extension files (may contain session data)
+helium10/extensions/*.crx
+helium10/extensions/*.zip
+helium10/extensions/extension_config.json
