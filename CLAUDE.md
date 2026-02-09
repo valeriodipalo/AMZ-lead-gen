@@ -10,13 +10,13 @@ Multi-stage pipeline to find Amazon.it sellers, score their listings, and enrich
 
 1. **BlackBox export** (input XLSX) → raw product/seller data from Amazon.it
 2. **Jungle Scout enrichment** → listing quality scores, buy box ownership, fees
-3. **Seller contact enrichment** → business name, LinkedIn people, email/phone via Apollo
+3. **Seller contact enrichment** (4 stages) → business name, LinkedIn company + people, email/phone via Apollo
 
 ## Key Files
 
 ```
-AMZ-lead-gen/
-├── enrich_seller_contacts.py  # 3-stage contact enrichment pipeline (Apify)
+Vendora-lead-gen/
+├── enrich_seller_contacts.py  # 4-stage contact enrichment pipeline (Apify)
 ├── js_enrich_lqs.py           # Jungle Scout LQS enrichment
 ├── js_api_client.py           # Jungle Scout API client
 ├── js_config.py               # Jungle Scout configuration
@@ -28,10 +28,11 @@ AMZ-lead-gen/
 ├── input/
 │   └── *.xlsx                 # BlackBox export files
 ├── output/
-│   ├── enriched_leads_lqs.csv # Jungle Scout enriched leads
+│   ├── enriched_leads_lqs.csv # Jungle Scout enriched leads (pipeline input)
 │   ├── seller_profiles.csv    # Stage 1: Amazon seller profiles
-│   ├── linkedin_people.csv    # Stage 2: LinkedIn employees
-│   ├── apollo_contacts.csv    # Stage 3: Apollo email/phone
+│   ├── linkedin_companies.csv # Stage 2: LinkedIn company URLs
+│   ├── linkedin_people.csv    # Stage 3: LinkedIn employees
+│   ├── apollo_contacts.csv    # Stage 4: Apollo email/phone
 │   ├── enriched_leads_full.csv # Final merged output
 │   └── buybox_mismatches.csv  # Buy box analysis
 └── docs/
@@ -40,13 +41,24 @@ AMZ-lead-gen/
 
 ## Contact Enrichment Pipeline
 
-Replicates the manual lead research workflow:
+Replicates the manual lead research workflow in 4 stages:
 
 ```
 Stage 1: Amazon seller page → legal business name, address, phone
-Stage 2: LinkedIn search → company page → employees + roles
-Stage 3: Apollo enrichment → verified email + phone for top leads
+Stage 2: LinkedIn company search → find company URL by business name
+Stage 3: LinkedIn employees → list people + roles for each company
+Stage 4: Apollo enrichment → verified email + phone for top leads
 ```
+
+Data flows forward: Stage 1 → Stage 2 → Stage 3 → Stage 4 → Merge.
+Each stage saves a CSV so you can resume from any point.
+
+The `enrichment_stage` field in the final output tracks how far each seller got:
+- 0 = No data
+- 1 = Amazon profile only
+- 2 = Amazon + LinkedIn company found
+- 3 = Amazon + LinkedIn company + people
+- 4 = Full (Amazon + LinkedIn + Apollo email/phone)
 
 ### Usage
 
@@ -57,14 +69,14 @@ export APIFY_API_TOKEN='apify_api_...'
 # Cost estimate
 python3 enrich_seller_contacts.py --dry-run
 
-# Test with 3 sellers
+# Test with 5 sellers
 python3 enrich_seller_contacts.py --test
 
 # Full run
 python3 enrich_seller_contacts.py
 
 # Run specific stage, resuming from saved intermediates
-python3 enrich_seller_contacts.py --stage 2 --resume
+python3 enrich_seller_contacts.py --stage 3 --resume
 ```
 
 ## Jungle Scout Enrichment

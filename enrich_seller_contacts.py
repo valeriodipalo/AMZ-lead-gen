@@ -6,13 +6,13 @@ Replicates the manual lead research workflow:
 
   Stage 1: Amazon seller page → legal business name, address, phone
            (click seller under buy button → seller profile page)
-  Stage 2: LinkedIn search with business name → company page → employees + roles
-           (search company on LinkedIn, browse employees, see titles)
-  Stage 3: Apollo-style enrichment → verified email + phone for interesting people
+  Stage 2: LinkedIn company search → find company URL by business name
+  Stage 3: LinkedIn employees → list people + roles for each company
+  Stage 4: Apollo-style enrichment → verified email + phone for interesting people
            (run Apollo/leads-finder on the decision makers you want to contact)
 
 Usage:
-    python3 enrich_seller_contacts.py --test          # 3 sellers
+    python3 enrich_seller_contacts.py --test          # 5 sellers
     python3 enrich_seller_contacts.py --dry-run       # cost estimate only
     python3 enrich_seller_contacts.py                 # full run
     python3 enrich_seller_contacts.py --stage 2 --resume  # resume from stage 2
@@ -40,29 +40,87 @@ INPUT_CSV = Path("output/enriched_leads_lqs.csv")
 OUTPUT_DIR = Path("output")
 
 STAGE1_OUTPUT = OUTPUT_DIR / "seller_profiles.csv"
-STAGE2_OUTPUT = OUTPUT_DIR / "linkedin_people.csv"
-STAGE3_OUTPUT = OUTPUT_DIR / "apollo_contacts.csv"
+STAGE2_OUTPUT = OUTPUT_DIR / "linkedin_companies.csv"
+STAGE3_OUTPUT = OUTPUT_DIR / "linkedin_people.csv"
+STAGE4_OUTPUT = OUTPUT_DIR / "apollo_contacts.csv"
 FINAL_OUTPUT = OUTPUT_DIR / "enriched_leads_full.csv"
 
 AMAZON_DOMAIN_CODE = "it"
 DEFAULT_TOP_LEADS = 15
 
 # Actors
-ACTOR_SELLER_SCRAPER = "axesso_data/amazon-seller-scraper"
-ACTOR_LINKEDIN_COMPANY_SEARCH = "harvestapi/linkedin-company-search"
+ACTOR_SELLER_SCRAPER = "jdZC3PJbfw7tuh88C"  # junglee/amazon-seller-scraper
+ACTOR_LINKEDIN_COMPANY_SEARCH = "apimaestro/linkedin-companies-search-scraper"
 ACTOR_LINKEDIN_EMPLOYEES = "harvestapi/linkedin-company-employees"
 ACTOR_LEADS_FINDER = "code_crafter/leads-finder"
 
-# Boilerplate URLs to ignore from Amazon seller descriptions
-IGNORED_URL_DOMAINS = [
-    "ec.europa.eu", "europa.eu", "webgate.ec.europa.eu",
-    "amazon.it", "amazon.com", "amazon.de", "amazon.co.uk",
-    "amazon.fr", "amazon.es", "sellercentral.amazon",
+# LinkedIn location filter (Italy geoId)
+LINKEDIN_LOCATION_ID = "103350119"
+
+# Industry whitelist — only keep LinkedIn matches in relevant sectors
+INDUSTRY_WHITELIST = [
+    "cosmetics", "personal care", "beauty", "skincare", "hair",
+    "wellness", "fitness", "health",
+    "pharmaceutical",
+    "retail health", "retail",
+    "apparel", "fashion",
+    "consumer goods",
+    "manufacturing",
+    "trade", "e-commerce", "wholesale", "distribution",
+]
+def is_industry_relevant(industry: str) -> bool:
+    """Check if a LinkedIn company industry matches our target sectors."""
+    if not industry:
+        return True  # no industry info = don't filter out
+    ind_lower = industry.lower()
+    return any(w in ind_lower for w in INDUSTRY_WHITELIST)
+
+# Italian legal form suffixes to strip for fuzzy LinkedIn search
+# Applied in order: first remove compound forms, then simple ones
+_LEGAL_FORM_PATTERNS = [
+    r"\bsociet[àáaÀÁA]\s+benefit\b",   # "società benefit" / "societá benefit"
+    r"\bs\.?r\.?l\.?s\.?\b\.?",         # srls / s.r.l.s.
+    r"\bs\.?r\.?l\.?\b\.?",             # srl / s.r.l.
+    r"\bs\.?p\.?a\.?\b\.?",             # spa / s.p.a.
+    r"\bs\.?a\.?s\.?\b\.?",             # sas / s.a.s.
+    r"\bs\.?n\.?c\.?\b\.?",             # snc / s.n.c.
+    r"\b&\s*c\.?\s*$",                   # trailing "& C." (before "di" so it's stripped first)
+    r"\be\s+c\.?\s*$",                   # trailing "e C."
+    r"\bdi\s+\S+(\s+\S+)*\s*$",         # trailing "di <name>" (\S+ to match & and accents)
 ]
 
-# LinkedIn seniority filter IDs for decision makers
-# 320=Owner/Partner, 310=CXO, 300=VP, 220=Director, 130=Strategic
-SENIORITY_FILTER = ["320", "310", "300", "220"]
+
+def strip_legal_form(name: str) -> str:
+    """Remove Italian legal form suffixes from a company name.
+
+    Only modifies the name if a legal form is actually present.
+    Returns the cleaned name, or the original if nothing matched.
+    """
+    cleaned = name.strip()
+    for pattern in _LEGAL_FORM_PATTERNS:
+        cleaned = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().rstrip("- ,.")
+    if cleaned and cleaned != name.strip():
+        return cleaned
+    return name.strip()
+
+
+# Dotted legal form → compact version (S.R.L. → SRL, etc.)
+_LEGAL_SIMPLIFY = [
+    (r"\bs\.r\.l\.s\.?\b", "SRLS"),
+    (r"\bs\.r\.l\.?\b", "SRL"),
+    (r"\bs\.p\.a\.?\b", "SPA"),
+    (r"\bs\.a\.s\.?\b", "SAS"),
+    (r"\bs\.n\.c\.?\b", "SNC"),
+]
+
+
+def simplify_legal_punctuation(name: str) -> str:
+    """Replace dotted legal forms with compact versions: S.R.L. → SRL."""
+    result = name
+    for pattern, replacement in _LEGAL_SIMPLIFY:
+        result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
+    return result.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -147,217 +205,322 @@ def load_csv(path: Path) -> list[dict]:
 # Stage 1: Amazon Seller Page → Business Name
 # ---------------------------------------------------------------------------
 
-def stage1_amazon_sellers(sellers: list[dict], batch_size: int = 10) -> list[dict]:
+def stage1_amazon_sellers(leads_subset: list[dict], batch_size: int = 5) -> list[dict]:
     """
-    Like clicking the seller name under the buy button on Amazon.
-    Extracts: legal business name, address, phone from seller profile.
+    Scrape seller info from product pages using junglee/amazon-seller-scraper.
+    Input: product URLs (the actor visits the product page and extracts the seller).
+    Output: business name, VAT, address, phone, email for each seller.
     """
     print("\n" + "=" * 60)
-    print("STAGE 1: Amazon Seller Profiles")
-    print(f"  {len(sellers)} sellers to look up")
+    print("STAGE 1: Amazon Seller Profiles (via product pages)")
+    print(f"  {len(leads_subset)} product URLs to process")
     print("=" * 60)
+
+    # Deduplicate by seller_id so we only scrape each seller once
+    seen_sellers = set()
+    urls_to_scrape = []
+    for lead in leads_subset:
+        sid = lead.get("buy_box_owner_seller_id", "").strip()
+        url = lead.get("URL", "").strip()
+        if sid and url and sid not in seen_sellers:
+            seen_sellers.add(sid)
+            urls_to_scrape.append({"url": url, "seller_id": sid, "seller_name": lead.get("buy_box_owner", "")})
+
+    print(f"  {len(urls_to_scrape)} unique sellers to scrape")
 
     all_results = []
 
-    for i in range(0, len(sellers), batch_size):
-        batch = sellers[i:i + batch_size]
+    for i in range(0, len(urls_to_scrape), batch_size):
+        batch = urls_to_scrape[i:i + batch_size]
         batch_num = i // batch_size + 1
-        total_batches = (len(sellers) + batch_size - 1) // batch_size
-        print(f"\n  Batch {batch_num}/{total_batches} ({len(batch)} sellers)")
+        total_batches = (len(urls_to_scrape) + batch_size - 1) // batch_size
+        print(f"\n  Batch {batch_num}/{total_batches} ({len(batch)} products)")
+
+        # Build a mapping from URL to seller info for matching results back
+        url_to_seller = {item["url"]: item for item in batch}
 
         input_data = {
-            "input": [
-                {"sellerId": s["seller_id"], "domainCode": AMAZON_DOMAIN_CODE}
-                for s in batch
-            ]
+            "startUrls": [{"url": item["url"]} for item in batch],
+            "maxItemsPerStartUrl": 1,
+            "saveOnlySeller": True,
+            "proxyCountry": "IT",
         }
 
         try:
-            items = run_actor_and_get_results(ACTOR_SELLER_SCRAPER, input_data, timeout=120)
+            items = run_actor_and_get_results(ACTOR_SELLER_SCRAPER, input_data, timeout=180)
         except Exception as e:
             print(f"    ERROR in batch {batch_num}: {e}")
             items = []
 
         for item in items:
-            details = item.get("sellerDetails", {}) or {}
+            seller_id = item.get("id", "")
+            seller_name = item.get("name", "")
+            biz_name = item.get("businessName", "")
+            vat = item.get("VAT", "")
+            phone = item.get("phone", "")
+            email = item.get("email", "")
 
-            # Extract business name (key varies: "Business Name:", etc.)
-            biz_name = ""
-            for key in details:
-                if "name" in key.lower() and "business" in key.lower():
-                    biz_name = details[key]
-                    break
+            # Address comes as a list: [street, city, province, zip, country]
+            addr_parts = item.get("address", [])
+            if isinstance(addr_parts, list):
+                address = ", ".join(str(p) for p in addr_parts if p)
+            else:
+                address = str(addr_parts) if addr_parts else ""
 
-            # Extract address (pipe-separated)
-            address = ""
-            for key in details:
-                if "address" in key.lower():
-                    raw = details[key]
-                    if raw and "|" in raw:
-                        address = ", ".join(p.strip() for p in raw.split("|") if p.strip())
-                    else:
-                        address = raw or ""
-                    break
+            # Feedback stats
+            positive_lifetime = item.get("positiveLifetime", "")
+            feedback_lifetime = item.get("feedbackCountLifetime", "")
 
-            # Use business name, fallback to Amazon store name
-            display_name = biz_name or item.get("sellerName", "")
+            display_name = biz_name or seller_name
 
             result = {
-                "seller_id": item.get("sellerId", ""),
-                "seller_name": item.get("sellerName", ""),
+                "seller_id": seller_id,
+                "seller_name": seller_name,
                 "business_name": biz_name,
-                "business_name_for_search": display_name,  # What we'll search on LinkedIn
+                "business_name_for_search": display_name,
+                "vat_number": vat,
                 "address": address,
-                "phone": item.get("sellerContactPhone", ""),
-                "rating": item.get("rating", ""),
-                "review_count": item.get("countRating", ""),
+                "phone": phone,
+                "email": email,
+                "positive_feedback_pct": positive_lifetime,
+                "feedback_count": feedback_lifetime,
             }
             all_results.append(result)
+            print(f"    {seller_name}: {biz_name or '(no biz name)'} | {email or '(no email)'} | {phone or '(no phone)'}")
 
-        if i + batch_size < len(sellers):
+        if i + batch_size < len(urls_to_scrape):
             time.sleep(2)
 
     found_names = sum(1 for r in all_results if r["business_name_for_search"])
-    print(f"\n  Stage 1 complete: {len(all_results)} profiles, {found_names} with business names")
+    found_emails = sum(1 for r in all_results if r["email"])
+    found_phones = sum(1 for r in all_results if r["phone"])
+    print(f"\n  Stage 1 complete: {len(all_results)} profiles")
+    print(f"    With business names: {found_names}")
+    print(f"    With email: {found_emails}")
+    print(f"    With phone: {found_phones}")
     return all_results
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: LinkedIn — Search Company → List Employees + Roles
+# Stage 2: LinkedIn — Search Company URL by Business Name
 # ---------------------------------------------------------------------------
 
-def stage2_linkedin_people(profiles: list[dict]) -> list[dict]:
+def stage2_linkedin_companies(profiles: list[dict]) -> list[dict]:
     """
-    Like searching a company name on LinkedIn, clicking into it,
-    and browsing the employees to see who works there and their roles.
+    Search LinkedIn for each seller's company by business name.
 
-    Two sub-steps:
-      2a: Search LinkedIn for company by business name → get company URL
-      2b: List employees of that company filtered by seniority
+    Strategy — progressive relaxation of the legal form:
+      1. Seller name (brand, e.g. "Apaxil")
+      2. Exact business name (e.g. "Pegasus Italia srl")
+      3. Business name with simplified punctuation (e.g. "UNIONDERMA SRL" from "UNIONDERMA S.R.L.")
+      4. Business name without legal form (e.g. "Pegasus Italia")
+    Duplicates across steps are automatically skipped.
+
+    Returns rows: seller_id, seller_name, linkedin_url, linkedin_name, linkedin_industry
     """
     print("\n" + "=" * 60)
-    print("STAGE 2: LinkedIn Company Search + Employees")
+    print("STAGE 2: LinkedIn Company Search")
     print("=" * 60)
 
-    sellers_to_search = [p for p in profiles if p.get("business_name_for_search")]
-    print(f"  {len(sellers_to_search)} sellers with business names to search")
+    sellers_to_search = [p for p in profiles if p.get("seller_name") or p.get("business_name")]
+    print(f"  {len(sellers_to_search)} sellers to search")
 
     if not sellers_to_search:
-        print("  No business names found - skipping Stage 2")
+        print("  No seller names found - skipping Stage 2")
         return []
 
-    # --- 2a: Search LinkedIn for each company name ---
-    print("\n  --- Step 2a: Finding companies on LinkedIn ---")
-    company_urls = {}  # seller_id -> linkedin company URL
+    results = []
 
     for idx, profile in enumerate(sellers_to_search, 1):
-        name = profile["business_name_for_search"]
         sid = profile["seller_id"]
-        print(f"  [{idx}/{len(sellers_to_search)}] Searching LinkedIn for '{name}'...")
+        seller_name = profile.get("seller_name", "").strip()
+        biz_name = profile.get("business_name", "").strip()
 
-        input_data = {
-            "scraperMode": "short",
-            "searchQuery": name,
-            "locations": ["Italy"],
-            "maxItems": 3,
-        }
+        # Build search attempts with deduplication
+        search_attempts = []
+        seen_queries = set()
 
-        try:
-            items = run_actor_and_get_results(ACTOR_LINKEDIN_COMPANY_SEARCH, input_data, timeout=60)
-        except Exception as e:
-            print(f"    ERROR: {e}")
-            items = []
+        def _add(label, query):
+            q = query.strip()
+            q_lower = q.lower()
+            if q_lower and q_lower not in seen_queries:
+                seen_queries.add(q_lower)
+                search_attempts.append((label, q))
 
-        if items:
-            # Take best match — first result from LinkedIn search
-            best = items[0]
-            li_url = best.get("url", "") or best.get("linkedInUrl", "") or best.get("companyUrl", "")
-            if not li_url:
-                # Try to construct from universalName
-                uname = best.get("universalName", "") or best.get("companyId", "")
-                if uname:
-                    li_url = f"https://www.linkedin.com/company/{uname}"
-            if li_url:
-                company_urls[sid] = li_url
-                print(f"    Found: {li_url}")
+        # 1. Seller / brand name
+        if seller_name:
+            _add("seller name", seller_name)
+        # 2-4. Business name variants (exact → simplified dots → no legal form)
+        if biz_name:
+            _add("business name (exact)", biz_name)
+            _add("business name (no dots)", simplify_legal_punctuation(biz_name))
+            _add("business name (no legal form)", strip_legal_form(biz_name))
+
+        print(f"  [{idx}/{len(sellers_to_search)}] {seller_name} ({biz_name})")
+
+        found = False
+        for attempt_label, query in search_attempts:
+            print(f"    Trying {attempt_label}: '{query}'...")
+
+            input_data = {"keyword": query, "limit": 3}
+
+            try:
+                items = run_actor_and_get_results(ACTOR_LINKEDIN_COMPANY_SEARCH, input_data, timeout=60)
+            except Exception as e:
+                print(f"      ERROR: {e}")
+                items = []
+
+            # Filter out "not found" placeholder results
+            items = [it for it in items if not it.get("message")]
+
+            if items:
+                best = items[0]
+                li_url = best.get("company_url", "") or best.get("url", "")
+                li_name = best.get("name", "")
+                li_industry = best.get("industry", "")
+                if li_url:
+                    if not is_industry_relevant(li_industry):
+                        print(f"      Skipped: {li_name} ({li_industry}) - irrelevant industry")
+                    else:
+                        results.append({
+                            "seller_id": sid,
+                            "seller_name": seller_name,
+                            "linkedin_url": li_url,
+                            "linkedin_name": li_name,
+                            "linkedin_industry": li_industry,
+                        })
+                        print(f"      Found: {li_name} ({li_industry}) → {li_url}")
+                        found = True
+                        break
+                else:
+                    print(f"      No URL in result")
             else:
-                print(f"    No URL in result")
-        else:
-            print(f"    Not found on LinkedIn")
+                print(f"      Not found")
+
+            time.sleep(1)
+
+        if not found:
+            print(f"    Not found on LinkedIn with any name")
 
         time.sleep(1)
 
-    print(f"\n  Found {len(company_urls)} companies on LinkedIn")
+    print(f"\n  Stage 2 complete: {len(results)} companies found on LinkedIn")
+    return results
 
-    if not company_urls:
-        print("  No LinkedIn companies found - skipping employee search")
+
+# ---------------------------------------------------------------------------
+# Stage 3: LinkedIn — List Employees + Roles for Each Company
+# ---------------------------------------------------------------------------
+
+def stage3_linkedin_people(companies: list[dict]) -> list[dict]:
+    """
+    List employees for each LinkedIn company found in Stage 2.
+
+    Takes the companies list (from stage 2 output or CSV) and fetches
+    employees for each one.
+    """
+    print("\n" + "=" * 60)
+    print("STAGE 3: LinkedIn Employee Search")
+    print("=" * 60)
+
+    if not companies:
+        print("  No companies from Stage 2 - skipping")
         return []
 
-    # --- 2b: Get employees for each company ---
-    print("\n  --- Step 2b: Listing employees + roles ---")
+    # Build name→seller lookup for matching results back to sellers
+    name_to_seller = {}
+    all_urls = []
+    for c in companies:
+        sid = c["seller_id"]
+        li_url = c.get("linkedin_url", "")
+        li_name = c.get("linkedin_name", "").strip()
+        if li_url:
+            all_urls.append(li_url)
+            if li_name:
+                name_to_seller[li_name.lower()] = {
+                    "seller_id": sid,
+                    "seller_name": c.get("seller_name", sid),
+                    "linkedin_url": li_url,
+                }
 
-    # Process companies one-by-one to map results back to sellers
+    print(f"  {len(all_urls)} companies to search for employees")
+
+    if not all_urls:
+        print("  No LinkedIn company URLs - skipping employee search")
+        return []
+
+    # Single batch call for all companies
+    max_per_company = 20
+    input_data = {
+        "companies": all_urls,
+        "profileScraperMode": "Short ($4 per 1k)",
+        "maxItems": len(all_urls) * max_per_company,
+        "companyBatchMode": "one_by_one",
+        "maxItemsPerCompany": max_per_company,
+    }
+
+    print(f"  Batch call: {len(all_urls)} companies, up to {input_data['maxItems']} profiles...")
+
+    try:
+        items = run_actor_and_get_results(ACTOR_LINKEDIN_EMPLOYEES, input_data, timeout=300)
+    except Exception as e:
+        print(f"    ERROR: {e}")
+        items = []
+
+    # Map results back to sellers via companyName
     all_people = []
+    unmatched = 0
 
-    for idx, (sid, company_url) in enumerate(company_urls.items(), 1):
-        seller_name = next((p["business_name_for_search"] for p in profiles if p["seller_id"] == sid), sid)
-        print(f"  [{idx}/{len(company_urls)}] Getting employees of '{seller_name}'...")
+    for person in items:
+        # harvestapi returns: firstName, lastName, linkedinUrl, currentPositions
+        positions = person.get("currentPositions", [])
 
-        # Don't filter by seniority — small Italian companies often
-        # have 1-5 people, and the owner might not have formal seniority
-        # tags. Just get everyone, we'll pick the decision maker ourselves.
-        input_data = {
-            "companies": [company_url],
-            "profileScraperMode": "Short ($4 per 1k)",
-            "maxItems": 10,
-            "companyBatchMode": "one_by_one",
-            "maxItemsPerCompany": 10,
-        }
+        # Match by companyName from currentPositions[0]
+        company_name_raw = ""
+        if positions and isinstance(positions, list):
+            company_name_raw = positions[0].get("companyName", "")
 
-        try:
-            items = run_actor_and_get_results(ACTOR_LINKEDIN_EMPLOYEES, input_data, timeout=120)
-        except Exception as e:
-            print(f"    ERROR: {e}")
-            items = []
+        seller_info = name_to_seller.get(company_name_raw.lower()) if company_name_raw else None
+        if not seller_info:
+            unmatched += 1
+            continue
 
-        for person in items:
-            # harvestapi returns: firstName, lastName, linkedinUrl, currentPositions
-            first = person.get("firstName", "")
-            last = person.get("lastName", "")
-            full_name = f"{first} {last}".strip() or person.get("fullName", "") or person.get("name", "")
+        first = person.get("firstName", "")
+        last = person.get("lastName", "")
+        full_name = f"{first} {last}".strip() or person.get("fullName", "") or person.get("name", "")
 
-            # Title is inside currentPositions[0].title
-            positions = person.get("currentPositions", [])
-            if positions and isinstance(positions, list):
-                title = positions[0].get("title", "")
-            else:
-                title = person.get("headline", "") or person.get("title", "")
+        # Title is inside currentPositions[0].title
+        if positions and isinstance(positions, list):
+            title = positions[0].get("title", "")
+        else:
+            title = person.get("headline", "") or person.get("title", "")
 
-            profile_url = person.get("linkedinUrl", "") or person.get("url", "") or person.get("profileUrl", "")
-            loc = person.get("location", {})
-            location = loc.get("linkedinText", "") if isinstance(loc, dict) else str(loc)
+        profile_url = person.get("linkedinUrl", "") or person.get("url", "") or person.get("profileUrl", "")
+        loc = person.get("location", {})
+        location = loc.get("linkedinText", "") if isinstance(loc, dict) else str(loc)
 
-            all_people.append({
-                "seller_id": sid,
-                "company_name": seller_name,
-                "company_linkedin_url": company_url,
-                "person_name": full_name,
-                "person_title": title,
-                "person_linkedin_url": profile_url,
-                "person_location": location,
-            })
+        all_people.append({
+            "seller_id": seller_info["seller_id"],
+            "company_name": seller_info["seller_name"],
+            "company_linkedin_url": seller_info["linkedin_url"],
+            "person_name": full_name,
+            "person_title": title,
+            "person_linkedin_url": profile_url,
+            "person_location": location,
+        })
 
-        time.sleep(1)
+    if unmatched:
+        print(f"  Skipped {unmatched} profiles (company name didn't match any seller)")
 
-    print(f"\n  Stage 2 complete: {len(all_people)} people found across {len(company_urls)} companies")
+    print(f"\n  Stage 3 complete: {len(all_people)} people found across {len(all_urls)} companies")
     return all_people
 
 
 # ---------------------------------------------------------------------------
-# Stage 3: Apollo-style Enrichment → Email + Phone
+# Stage 4: Apollo-style Enrichment → Email + Phone
 # ---------------------------------------------------------------------------
 
-def stage3_apollo_enrichment(
+def stage4_apollo_enrichment(
     leads: list[dict],
     people: list[dict],
     top_n: int = DEFAULT_TOP_LEADS,
@@ -370,11 +533,11 @@ def stage3_apollo_enrichment(
     Only runs on the top N sellers by revenue.
     """
     print("\n" + "=" * 60)
-    print("STAGE 3: Apollo Enrichment (Email + Phone)")
+    print("STAGE 4: Apollo Enrichment (Email + Phone)")
     print("=" * 60)
 
     if not people:
-        print("  No people from Stage 2 - skipping")
+        print("  No people from Stage 3 - skipping")
         return []
 
     # Get unique seller IDs that have people
@@ -470,7 +633,7 @@ def stage3_apollo_enrichment(
         time.sleep(1)
 
     found_emails = sum(1 for r in results if r.get("person_email"))
-    print(f"\n  Stage 3 complete: {found_emails}/{len(results)} contacts with verified email")
+    print(f"\n  Stage 4 complete: {found_emails}/{len(results)} contacts with verified email")
     return results
 
 
@@ -481,6 +644,7 @@ def stage3_apollo_enrichment(
 def merge_all(
     leads: list[dict],
     profiles: list[dict],
+    companies: list[dict],
     people: list[dict],
     contacts: list[dict],
 ) -> list[dict]:
@@ -491,6 +655,7 @@ def merge_all(
 
     # Index by seller_id
     profile_map = {p["seller_id"]: p for p in profiles}
+    company_map = {c["seller_id"]: c for c in companies}
 
     # For people: pick the best person per seller (first = highest seniority)
     people_map = {}
@@ -509,17 +674,21 @@ def merge_all(
         # Stage 1: Amazon seller profile
         prof = profile_map.get(sid, {})
         row["seller_business_name"] = prof.get("business_name", "") or prof.get("business_name_for_search", "")
+        row["seller_vat"] = prof.get("vat_number", "")
         row["seller_address"] = prof.get("address", "")
         row["seller_phone_amazon"] = prof.get("phone", "")
+        row["seller_email_amazon"] = prof.get("email", "")
+        row["seller_feedback_pct"] = prof.get("positive_feedback_pct", "")
+        row["seller_feedback_count"] = prof.get("feedback_count", "")
 
-        # Stage 2: LinkedIn people
+        # Stage 2-3: LinkedIn people
         person = people_map.get(sid, {})
         row["linkedin_company_url"] = person.get("company_linkedin_url", "")
         row["contact_person_name"] = person.get("person_name", "")
         row["contact_person_title"] = person.get("person_title", "")
         row["contact_linkedin_url"] = person.get("person_linkedin_url", "")
 
-        # Stage 3: Apollo contacts
+        # Stage 4: Apollo contacts
         contact = contact_map.get(sid, {})
         if contact:
             # Apollo data overrides/enriches LinkedIn data
@@ -534,10 +703,12 @@ def merge_all(
         stage = 0
         if prof.get("business_name") or prof.get("address") or prof.get("phone"):
             stage = 1
-        if person.get("person_name"):
+        if company_map.get(sid):
             stage = 2
-        if contact.get("person_email") or contact.get("person_phone"):
+        if person.get("person_name"):
             stage = 3
+        if contact.get("person_email") or contact.get("person_phone"):
+            stage = 4
         row["enrichment_stage"] = stage
 
         enriched.append(row)
@@ -566,16 +737,21 @@ def print_summary(enriched: list[dict]):
     print("=" * 60)
     print(f"Total leads: {total}  |  Unique sellers: {len(unique_sellers)}")
     print()
+    has_vat = sum(1 for r in enriched if r.get("seller_vat"))
+    has_amz_email = sum(1 for r in enriched if r.get("seller_email_amazon"))
+
     print("  Stage 1 (Amazon seller page):")
     print(f"    Business name:      {has_biz_name:>3}/{total}")
+    print(f"    VAT number:         {has_vat:>3}/{total}")
     print(f"    Business address:   {has_address:>3}/{total}")
+    print(f"    Amazon email:       {has_amz_email:>3}/{total}")
     print(f"    Amazon phone:       {sum(1 for r in enriched if r.get('seller_phone_amazon')):>3}/{total}")
     print()
-    print("  Stage 2 (LinkedIn people):")
+    print("  Stage 2-3 (LinkedIn company + people):")
     print(f"    Contact person:     {has_li_person:>3}/{total}")
     print(f"    LinkedIn profile:   {has_li_url:>3}/{total}")
     print()
-    print("  Stage 3 (Apollo email+phone):")
+    print("  Stage 4 (Apollo email+phone):")
     print(f"    Verified email:     {has_email:>3}/{total}")
     print(f"    Phone number:       {has_contact_phone:>3}/{total}")
 
@@ -589,8 +765,9 @@ def print_summary(enriched: list[dict]):
     labels = {
         0: "No data",
         1: "Amazon profile only",
-        2: "Amazon + LinkedIn people",
-        3: "Full (Amazon + LinkedIn + Apollo email/phone)",
+        2: "Amazon + LinkedIn company",
+        3: "Amazon + LinkedIn company + people",
+        4: "Full (Amazon + LinkedIn + Apollo email/phone)",
     }
     for stage in sorted(stage_counts.keys()):
         print(f"    Stage {stage}: {stage_counts[stage]:>3} leads - {labels.get(stage, '')}")
@@ -604,14 +781,14 @@ def print_summary(enriched: list[dict]):
 
 def main():
     parser = argparse.ArgumentParser(description="Seller Contact Enrichment Pipeline")
-    parser.add_argument("--stage", type=int, choices=[1, 2, 3],
+    parser.add_argument("--stage", type=int, choices=[1, 2, 3, 4],
                         help="Run only this stage")
     parser.add_argument("--test", action="store_true",
                         help="Test mode: first 3 sellers only")
     parser.add_argument("--resume", action="store_true",
                         help="Resume using saved intermediate files")
     parser.add_argument("--top-leads", type=int, default=DEFAULT_TOP_LEADS,
-                        help=f"How many top sellers for Apollo (stage 3, default: {DEFAULT_TOP_LEADS})")
+                        help=f"How many top sellers for Apollo (stage 4, default: {DEFAULT_TOP_LEADS})")
     parser.add_argument("--input", type=str, default=str(INPUT_CSV))
     parser.add_argument("--dry-run", action="store_true",
                         help="Show cost estimate only")
@@ -631,9 +808,12 @@ def main():
     sellers = get_unique_sellers(leads)
     print(f"Loaded {len(leads)} leads with {len(sellers)} unique sellers")
 
+    test_leads = None
     if args.test:
-        sellers = sellers[:3]
-        print(f"*** TEST MODE: {len(sellers)} sellers ***")
+        sellers = sellers[:5]
+        test_sids = set(s["seller_id"] for s in sellers)
+        test_leads = [l for l in leads if l.get("buy_box_owner_seller_id", "").strip() in test_sids]
+        print(f"*** TEST MODE: {len(sellers)} sellers, {len(test_leads)} leads ***")
 
     if args.dry_run:
         n = len(sellers)
@@ -642,10 +822,11 @@ def main():
         print(f"\n*** DRY RUN ***")
         print(f"\nStage 1: Amazon seller profiles")
         print(f"  {n} sellers × $0.0015 = ${n * 0.0015:.2f}")
-        print(f"\nStage 2: LinkedIn company search + employees")
-        print(f"  Company search: {n} searches × $0.002 = ${n * 0.002:.2f}")
-        print(f"  Employee listing: ~{li_est} companies × $0.02 start + ~5 people × $0.004 = ${li_est * 0.04:.2f}")
-        print(f"\nStage 3: Apollo enrichment (top {top})")
+        print(f"\nStage 2: LinkedIn company search")
+        print(f"  {n} searches × $0.002 = ${n * 0.002:.2f}")
+        print(f"\nStage 3: LinkedIn employee listing")
+        print(f"  ~{li_est} companies × $0.02 start + ~5 people × $0.004 = ${li_est * 0.04:.2f}")
+        print(f"\nStage 4: Apollo enrichment (top {top})")
         print(f"  {top} lookups × $0.02 start + ~3 leads × $0.002 = ${top * 0.026:.2f}")
         total = n * 0.0015 + n * 0.002 + li_est * 0.04 + top * 0.026
         print(f"\nEstimated total: ~${total:.2f}")
@@ -655,46 +836,62 @@ def main():
     run_stage = args.stage
 
     profiles = None
+    companies = None
     people = None
     contacts = None
 
-    # Stage 1
+    # In test mode, use the filtered leads subset
+    leads_for_stage1 = test_leads if args.test else leads
+
+    # Stage 1: Amazon seller profiles
     if run_stage is None or run_stage == 1:
-        profiles = stage1_amazon_sellers(sellers)
+        profiles = stage1_amazon_sellers(leads_for_stage1)
         save_csv(profiles, STAGE1_OUTPUT)
     elif args.resume:
         profiles = load_csv(STAGE1_OUTPUT)
         print(f"Resumed Stage 1: {len(profiles)} profiles")
 
-    # Stage 2
+    # Stage 2: LinkedIn company search
     if run_stage is None or run_stage == 2:
         if profiles is None and args.resume:
             profiles = load_csv(STAGE1_OUTPUT)
-        people = stage2_linkedin_people(profiles or [])
-        save_csv(people, STAGE2_OUTPUT)
+        companies = stage2_linkedin_companies(profiles or [])
+        save_csv(companies, STAGE2_OUTPUT)
     elif args.resume:
-        people = load_csv(STAGE2_OUTPUT)
-        print(f"Resumed Stage 2: {len(people)} people")
+        companies = load_csv(STAGE2_OUTPUT)
+        print(f"Resumed Stage 2: {len(companies)} companies")
 
-    # Stage 3
+    # Stage 3: LinkedIn employee search
     if run_stage is None or run_stage == 3:
-        if people is None and args.resume:
-            people = load_csv(STAGE2_OUTPUT)
-        contacts = stage3_apollo_enrichment(leads, people or [], top_n=args.top_leads)
-        save_csv(contacts, STAGE3_OUTPUT)
+        if companies is None and args.resume:
+            companies = load_csv(STAGE2_OUTPUT)
+        people = stage3_linkedin_people(companies or [])
+        save_csv(people, STAGE3_OUTPUT)
     elif args.resume:
-        contacts = load_csv(STAGE3_OUTPUT)
-        print(f"Resumed Stage 3: {len(contacts)} contacts")
+        people = load_csv(STAGE3_OUTPUT)
+        print(f"Resumed Stage 3: {len(people)} people")
+
+    # Stage 4: Apollo enrichment
+    if run_stage is None or run_stage == 4:
+        if people is None and args.resume:
+            people = load_csv(STAGE3_OUTPUT)
+        contacts = stage4_apollo_enrichment(leads, people or [], top_n=args.top_leads)
+        save_csv(contacts, STAGE4_OUTPUT)
+    elif args.resume:
+        contacts = load_csv(STAGE4_OUTPUT)
+        print(f"Resumed Stage 4: {len(contacts)} contacts")
 
     # Merge
     if profiles is None:
         profiles = load_csv(STAGE1_OUTPUT)
+    if companies is None:
+        companies = load_csv(STAGE2_OUTPUT) if STAGE2_OUTPUT.exists() else []
     if people is None:
-        people = load_csv(STAGE2_OUTPUT) if STAGE2_OUTPUT.exists() else []
+        people = load_csv(STAGE3_OUTPUT) if STAGE3_OUTPUT.exists() else []
     if contacts is None:
-        contacts = load_csv(STAGE3_OUTPUT) if STAGE3_OUTPUT.exists() else []
+        contacts = load_csv(STAGE4_OUTPUT) if STAGE4_OUTPUT.exists() else []
 
-    enriched = merge_all(leads, profiles, people, contacts)
+    enriched = merge_all(leads, profiles, companies, people, contacts)
     save_csv(enriched, FINAL_OUTPUT)
     print_summary(enriched)
 
